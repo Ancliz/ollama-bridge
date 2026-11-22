@@ -1,0 +1,10 @@
+# Local development only (VS Code, running outside Docker):
+# conda env create -p .venv -f environment.yml
+name: ollama-primer
+channels:
+  - conda-forge
+dependencies:
+  - python=3.13
+  - pip
+  - pip:
+      - -r requirements.txt

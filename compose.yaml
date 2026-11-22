@@ -1,0 +1,22 @@
+# Settings come from .env (see .env.example).
+services:
+  ollama-primer:
+    build: .
+    image: ollama-primer
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      # Inside the container, 127.0.0.1 is the container itself. host.docker.internal is this machine.
+      OLLAMA_UPSTREAM: ${OLLAMA_UPSTREAM:-http://host.docker.internal:11434}
+      PRIMER_PORT: 11435
+    extra_hosts:
+      - host.docker.internal:host-gateway
+    ports:
+      - ${PRIMER_PORT:-11435}:11435
+    volumes:
+      - state:/data
+
+volumes:
+  state:

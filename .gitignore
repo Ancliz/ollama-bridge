@@ -1,0 +1,26 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv
+venv
+.env
+
+# Tooling caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Editor / OS
+.idea/
+*.swp
+.DS_Store
+
+# Runtime state written by primer.py
+last_prefix.json
+
+# Keep shared VS Code settings, ignore personal ones
+.vscode/*
+!.vscode/settings.json
