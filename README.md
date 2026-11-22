@@ -52,7 +52,68 @@ Then add a second Ollama integration in Home Assistant with the URL `http://<thi
 its conversation agent the same settings (with `num_ctx` 8192), and choose it in the voice pipeline.
 The original integration is kept, so switching back takes one setting.
 
-`docker compose logs -f` shows each chat's prompt time, marked `cache hit` or `MISS`, and each prime.
+`docker compose logs -f` shows each chat's prompt time, marked `cache hit` or `MISS`, and each prime,
+as JSON lines; see [Logging](#logging) for reading them and sending them to Grafana.
+
+## Logging
+
+Logs go to one or more sinks, each with its own level, format and filters, set in `logging.json`
+next to `primer.py` (or the file `LOG_CONFIG` names). Without one, everything at `info` and above
+goes to the console as text. [logging.example.json](logging.example.json) uses every sink type.
+
+| Sink | Writes to | Options (defaults) |
+| --- | --- | --- |
+| `console` | stderr | |
+| `file` | `<dir>/<name>.jsonl`, rolled over at `maxMb` and at each start | `dir` (`logs`), `name` (`ollama-primer`), `maxMb` (10), `keep` (5 old files) |
+| `loki` | Loki's push API | `url`, `labels`, `username`, `password`, `headers`, `batchSize` (500), `batchSeconds` (1), `buffer` (10000), `timeout` (5) |
+| `syslog` | RFC 5424 syslog | `host`, `protocol` (`tcp`, `udp` or `tls`), `port` (601, 514 or 6514), `facility` (`user`), `buffer`, `timeout` |
+
+Every sink also takes:
+
+- `level`: the lowest level it writes: `debug`, `info`, `warning`, `error` or `critical`.
+- `format`: `text` or `json`. The console defaults to text, the others to JSON lines.
+- `include` and `exclude`: logger names to keep or skip, such as `aiohttp.access`, the one line per
+  request that aiohttp writes.
+
+At the top level, `levels` sets a logger's own lowest level, such as `{"asyncio": "warning"}`. A
+config that isn't valid stops ollama-primer at startup with a message naming the bad setting.
+
+The environment can set `LOG_LEVEL` (the level for sinks without one, default `info`), `LOG_HOST`
+(the `host` label), `LOG_SERVICE` (the `service` label, default `ollama-primer`) and `LOG_DIR` (the
+default `dir`).
+
+**Network sinks never hold up requests.** Lines wait in a buffer and a background thread sends them.
+While Loki or the syslog server is down, sending is retried, backing off to every 30 s, and once
+`buffer` lines are waiting the oldest are dropped. Loki gets one stream per level, labelled
+`service`, `host` and `level` plus your `labels`. Lines Loki refuses outright (a 4xx answer) are
+dropped instead of retried. Problems with a sink are reported on stderr.
+
+JSON lines carry each value as its own field, so Grafana can filter on them. Chats and primes have
+`event`, `model`, `prompt_tokens` and `prompt_ms`; chats add `cache`, `gen_tokens`, `gen_ms` and
+`tool_call`, and primes add `total_ms`. For example:
+`{service="ollama-primer"} | json | event="chat" | cache="miss"`.
+
+### In Docker, with Grafana
+
+`logging.docker.json`, the default in Docker, writes JSON lines to stdout and nothing else. Docker
+keeps up to 5 × 10 MB of them. Collecting the container's output with Alloy is the simplest route
+to Grafana, since ollama-primer then needs no network settings. To read them by eye:
+
+```sh
+docker compose logs -f --no-log-prefix | jq -Rr 'fromjson? | "\(.time) \(.level) \(.msg)"'
+```
+
+For your own config, `cp logging.example.json logging.json`, edit it, set
+`LOG_CONFIG_FILE=./logging.json` in `.env`, then run `docker compose up -d --force-recreate`. Do the
+same after each edit, since the file is mounted into the container.
+
+- Use a `loki` sink on machines without Alloy, and a `syslog` sink to send to a syslog listener,
+  such as Alloy's `loki.source.syslog` or Synology's Log Center. If Alloy also collects the
+  container's output, drop the console sink or every line reaches Loki twice.
+- Set `LOG_HOST` in `.env`, or the `host` label is the container ID.
+- File sinks write to `/data/logs` in the container, which is in the `state` volume.
+- Syslog over `tcp` or `udp`, and Loki over `http`, aren't encrypted. Keep them on the LAN, or use
+  `tls` and `https`.
 
 ## Development
 

@@ -21,6 +21,10 @@ htmlcov/
 # Runtime state written by primer.py
 last_prefix.json
 
+# Each machine's own log config, and file sink output
+logging.json
+logs/
+
 # Keep shared VS Code settings, ignore personal ones
 .vscode/*
 !.vscode/settings.json

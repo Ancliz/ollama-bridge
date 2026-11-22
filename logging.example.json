@@ -1,0 +1,16 @@
+{
+  "levels": { "asyncio": "warning" },
+  "sinks": [
+    { "type": "console", "exclude": ["aiohttp.access"] },
+    { "type": "file", "level": "debug", "maxMb": 10, "keep": 5 },
+    { "type": "file", "name": "errors", "level": "warning", "maxMb": 5, "keep": 10 },
+    { "type": "file", "name": "access", "include": ["aiohttp.access"], "maxMb": 10, "keep": 2 },
+    {
+      "type": "loki",
+      "url": "http://loki.lan:3100",
+      "labels": { "env": "home" },
+      "exclude": ["aiohttp.access"]
+    },
+    { "type": "syslog", "host": "nas.lan", "protocol": "tcp", "port": 601, "level": "warning" }
+  ]
+}

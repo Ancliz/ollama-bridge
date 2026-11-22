@@ -14,6 +14,7 @@ import argparse, asyncio, json, logging, os, time
 import aiohttp
 from aiohttp import web
 
+import logsetup
 from qwen35_prefix import system_prefix
 
 log = logging.getLogger("primer")
@@ -59,6 +60,7 @@ class Primer:
             if not self.primable(chat):
                 chat = None
             elif self.history_turns is not None and trim_history(chat, self.history_turns):
+                log.debug("chat %s: trimmed history to %d messages", chat.get("model"), len(chat["messages"]))
                 body = json.dumps(chat).encode()
 
         headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_HEADERS}
@@ -96,14 +98,21 @@ class Primer:
 
         if final:
             ms = final.get("prompt_eval_duration", 0) / 1e6
+            gen_ms = final.get("eval_duration", 0) / 1e6
             log.info("chat %s: prompt %s tokens read in %.0f ms (%s), %s tokens generated in %.0f ms%s",
                      chat.get("model"), final.get("prompt_eval_count"), ms, "cache hit" if ms < 1000 else "MISS",
-                     final.get("eval_count"), final.get("eval_duration", 0) / 1e6,
-                     ", tool call" if watcher.tool_calls else "")
+                     final.get("eval_count"), gen_ms, ", tool call" if watcher.tool_calls else "",
+                     extra={"event": "chat", "model": chat.get("model"), "prompt_tokens": final.get("prompt_eval_count"),
+                            "prompt_ms": round(ms), "cache": "hit" if ms < 1000 else "miss",
+                            "gen_tokens": final.get("eval_count"), "gen_ms": round(gen_ms),
+                            "tool_call": watcher.tool_calls})
+        else:
+            log.debug("chat %s: no final reply seen", chat.get("model"))
 
         prefix = system_prefix(chat.get("messages") or [], chat.get("tools") or [])
 
         if prefix is None:
+            log.debug("chat %s: system turn not recognised, not priming", chat.get("model"))
             return
         self.last = {"model": chat["model"], "prefix": prefix, "options": chat.get("options") or {},
                      "keep_alive": chat.get("keep_alive")}
@@ -143,14 +152,17 @@ class Primer:
                 result = await r.json(content_type=None)
 
             if r.status != 200:
-                log.warning("prime returned HTTP %s: %s", r.status, result)
+                log.warning("prime returned HTTP %s: %s", r.status, result,
+                            extra={"event": "prime", "model": last["model"], "status": r.status})
                 return
             
+            prompt_ms, total_ms = result.get("prompt_eval_duration", 0) / 1e6, (time.perf_counter() - start) * 1000
             log.info("primed %s: %s tokens, read in %.0f ms (%.0f ms total)", last["model"],
-                     result.get("prompt_eval_count"), result.get("prompt_eval_duration", 0) / 1e6,
-                     (time.perf_counter() - start) * 1000)
+                     result.get("prompt_eval_count"), prompt_ms, total_ms,
+                     extra={"event": "prime", "model": last["model"], "prompt_tokens": result.get("prompt_eval_count"),
+                            "prompt_ms": round(prompt_ms), "total_ms": round(total_ms)})
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
-            log.warning("prime failed: %s", err)
+            log.warning("prime failed: %s", err, extra={"event": "prime", "model": last["model"]})
 
     async def keep_warm(self):
         # Re-prime now and then, in case something else used the model or Ollama restarted.
@@ -159,6 +171,7 @@ class Primer:
             self.schedule()
 
     async def start(self, app):
+        log.info("forwarding to %s, priming %s", self.upstream, ", ".join(self.models) or "nothing")
         self.session = aiohttp.ClientSession(auto_decompress=False)
         if self.last:
             self.schedule()
@@ -242,7 +255,7 @@ def main():
     p.add_argument("--keep-history", action="store_true", default=env("PRIMER_KEEP_HISTORY", "") not in ("", "0", "false"),
                    help="forward earlier conversation turns untouched")
     args = p.parse_args()
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    logsetup.setup("ollama-primer", os.path.dirname(os.path.abspath(__file__)))
 
     primer = Primer(args.upstream, [m.strip() for m in args.models.split(",") if m.strip()], args.state, args.interval,
                     history_turns=None if args.keep_history else args.history_turns)
