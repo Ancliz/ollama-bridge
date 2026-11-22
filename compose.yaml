@@ -3,6 +3,7 @@ services:
   ollama-primer:
     build: .
     image: ollama-primer
+    container_name: ollama-primer
     restart: unless-stopped
     env_file:
       - path: .env
