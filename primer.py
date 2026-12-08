@@ -64,6 +64,7 @@ class Primer:
                 body = json.dumps(chat).encode()
 
         headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_HEADERS}
+        response = None
         self.inflight += 1
         try:
             async with self.session.request(
@@ -85,6 +86,18 @@ class Primer:
                         watcher.feed(chunk)
 
                 await response.write_eof()
+        except aiohttp.ClientConnectorError as err:
+            # Ollama is down or unreachable. Home Assistant retries on its own, so one line per request is enough.
+            log.warning("cannot reach Ollama for %s %s: %s", request.method, request.path, err,
+                        extra={"event": "unreachable", "method": request.method, "path": request.path})
+            return web.Response(status=502, text=f"cannot reach Ollama at {self.upstream}")
+        except ConnectionResetError:
+            if response is None:  # reset while sending to Ollama, not by Home Assistant
+                raise
+            # Home Assistant hung up before the answer came back, usually its own timeout.
+            log.info("%s %s: client went away before the answer", request.method, request.path,
+                     extra={"event": "client_gone", "method": request.method, "path": request.path})
+            return response
         finally:
             self.inflight -= 1
 
@@ -162,7 +175,8 @@ class Primer:
                      extra={"event": "prime", "model": last["model"], "prompt_tokens": result.get("prompt_eval_count"),
                             "prompt_ms": round(prompt_ms), "total_ms": round(total_ms)})
         except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
-            log.warning("prime failed: %s", err, extra={"event": "prime", "model": last["model"]})
+            # A timeout has no message of its own
+            log.warning("prime failed: %s", str(err) or type(err).__name__, extra={"event": "prime", "model": last["model"]})
 
     async def keep_warm(self):
         # Re-prime now and then, in case something else used the model or Ollama restarted.
