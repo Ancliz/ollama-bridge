@@ -1,280 +1,325 @@
-"""A pass-through proxy for Ollama that keeps qwen3.5's prompt cache warm for Home Assistant.
+"""An Ollama API in front of llama-server, so Home Assistant's Ollama integration can use it.
 
-qwen3.5 is a hybrid model: most layers are recurrent, so Ollama can only resume from the exact end of
-an earlier prompt, not from any shared prefix. Home Assistant's prompt is ~2000 tokens of tools and
-instructions followed by the question, so every new question re-read all of it (~8 s). After each
-final answer this sends the unchanging system turn on its own, asking for one token. Its end is then a
-point Ollama can resume from, and the next question only reads its own few tokens.
+Home Assistant speaks Ollama's chat API: NDJSON replies, tool call arguments as objects, and think and
+options fields. llama-server speaks OpenAI's: server-sent events and arguments as JSON strings. This
+translates /api/chat both ways and answers the other calls Home Assistant makes (/, /api/tags and
+/api/version) itself.
 
-Everything else is forwarded untouched, so Home Assistant just points its Ollama integration here.
+llama-server resumes each prompt from the longest part it has cached, so Home Assistant's tools and
+instructions are read once and each new question reads only its own tokens. Unlike Ollama, it needs
+no priming for that.
 """
 
-import argparse, asyncio, json, logging, os, time
+import argparse, asyncio, hashlib, json, logging, os, time
+from datetime import UTC, datetime
 
 import aiohttp
 from aiohttp import web
 
 import logsetup
-from qwen35_prefix import system_prefix
 
 log = logging.getLogger("primer")
 
-HOP_HEADERS = {"connection", "keep-alive", "transfer-encoding", "content-length", "content-encoding", "host"}
+# Ollama's options with a llama-server request field of their own. The rest, such as num_ctx, are
+# llama-server's startup settings.
+OPTIONS = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "min_p": "min_p", "seed": "seed",
+           "num_predict": "max_tokens", "stop": "stop", "repeat_penalty": "repeat_penalty",
+           "presence_penalty": "presence_penalty", "frequency_penalty": "frequency_penalty"}
+
+
+class Unsupported(ValueError):
+    """A request this can't translate."""
+
+
+class UpstreamError(Exception):
+    """An error llama-server reported partway through a streamed reply."""
+
+
+def now_iso():
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def to_openai(chat):
+    """The llama-server request for an Ollama chat request."""
+    messages, waiting = [], []  # waiting: (name, id) of tool calls not yet answered, oldest first
+    for m in chat.get("messages") or []:
+        if m.get("images"):
+            raise Unsupported("images aren't supported")
+        out = {"role": m.get("role"), "content": m.get("content") or ""}
+        for call in m.get("tool_calls") or []:
+            f = call.get("function") or {}
+            # Ollama has no call ids. Numbering them by position gives a conversation the same prompt
+            # each time it is sent, so it stays cached.
+            id = f"call_{len(messages)}_{len(out.setdefault('tool_calls', []))}"
+            waiting.append((f.get("name"), id))
+            arguments = f.get("arguments")
+            out["tool_calls"].append({"id": id, "type": "function", "function": {
+                "name": f.get("name"),
+                "arguments": arguments if isinstance(arguments, str) else json.dumps(arguments or {})}})
+        if out["role"] == "tool" and waiting:
+            # A result answers the call with its tool's name, or else the oldest one
+            match = next((i for i, (name, _) in enumerate(waiting) if name == m.get("tool_name")), 0)
+            out["tool_call_id"] = waiting.pop(match)[1]
+        messages.append(out)
+
+    body = {"model": model_id(chat.get("model")), "messages": messages, "stream": chat.get("stream", True) is not False}
+    if chat.get("tools"):
+        body["tools"] = chat["tools"]
+    if chat.get("format") == "json":
+        body["response_format"] = {"type": "json_object"}
+    elif isinstance(chat.get("format"), dict):
+        body["response_format"] = {"type": "json_schema", "json_schema": {"name": "reply", "schema": chat["format"]}}
+    if chat.get("think") is not None:
+        # Ollama also takes an effort level ("low" and so on), which only turns thinking on here
+        body["chat_template_kwargs"] = {"enable_thinking": bool(chat["think"])}
+    body.update({OPTIONS[k]: v for k, v in (chat.get("options") or {}).items() if k in OPTIONS})
+    return body
+
+
+def model_id(name):
+    """Home Assistant adds Ollama's default tag to a name without one."""
+    return name.removesuffix(":latest") if isinstance(name, str) else name
+
+
+def error_text(body):
+    """The message in an OpenAI-style error body, or the body itself."""
+    try:
+        error = json.loads(body)["error"]
+        return error.get("message") or json.dumps(error) if isinstance(error, dict) else str(error)
+    except (ValueError, KeyError, TypeError):
+        return body.strip() or "no details"
+
+
+async def events(content):
+    """llama-server's server-sent events, up to [DONE]."""
+    async for raw in content:
+        line = raw.decode().strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            return
+        try:
+            event = json.loads(data)
+        except ValueError:
+            log.debug("skipped an event that isn't JSON: %s", data[:200])
+            continue
+        if event.get("error"):
+            raise UpstreamError(error_text(data))
+        yield event
+
+
+class Reply:
+    """Writes Ollama's chat reply from llama-server's: NDJSON lines as text arrives, or one object when not streaming."""
+
+    def __init__(self, request, model, stream):
+        self.request, self.model, self.stream = request, model, stream
+        self.response = None
+        self.content, self.thinking, self.calls = [], [], {}
+        self.finish, self.timings, self.usage = "stop", {}, {}
+
+    def line(self, message, done, **extra):
+        return {"model": self.model, "created_at": now_iso(), "message": {"role": "assistant", **message},
+                "done": done, **extra}
+
+    async def write(self, line):
+        if self.response is None:
+            self.response = web.StreamResponse(headers={"Content-Type": "application/x-ndjson"})
+            self.response.enable_chunked_encoding()
+            await self.response.prepare(self.request)
+        await self.response.write(json.dumps(line).encode() + b"\n")
+
+    async def feed(self, event):
+        """One streamed event, or the whole reply when not streaming."""
+        self.timings = event.get("timings") or self.timings
+        self.usage = event.get("usage") or self.usage
+        for choice in event.get("choices") or []:
+            part = choice.get("delta") or choice.get("message") or {}
+            text, thought = part.get("content") or "", part.get("reasoning_content") or ""
+            self.content.append(text)
+            self.thinking.append(thought)
+            # Streamed tool calls arrive in pieces, matched by index
+            for i, call in enumerate(part.get("tool_calls") or []):
+                slot = self.calls.setdefault(call.get("index", i), {"name": "", "arguments": ""})
+                f = call.get("function") or {}
+                slot["name"] += f.get("name") or ""
+                slot["arguments"] += f.get("arguments") or ""
+            if choice.get("finish_reason"):
+                self.finish = choice["finish_reason"]
+            if self.stream and (text or thought):
+                await self.write(self.line({"content": text, **({"thinking": thought} if thought else {})}, False))
+
+    def tool_calls(self):
+        calls = []
+        for i in sorted(self.calls):
+            arguments = self.calls[i]["arguments"]
+            try:
+                arguments = json.loads(arguments) if arguments.strip() else {}
+            except ValueError:
+                pass  # passed on as text, for Home Assistant to report
+            calls.append({"function": {"name": self.calls[i]["name"], "arguments": arguments}})
+        return calls
+
+    async def done(self, received):
+        t = self.timings
+        stats = {"done_reason": "length" if self.finish == "length" else "stop",
+                 "total_duration": int((time.perf_counter() - received) * 1e9), "load_duration": 0,
+                 "prompt_eval_count": t.get("prompt_n", self.usage.get("prompt_tokens", 0)),
+                 "prompt_eval_duration": int(t.get("prompt_ms", 0) * 1e6),
+                 "eval_count": t.get("predicted_n", self.usage.get("completion_tokens", 0)),
+                 "eval_duration": int(t.get("predicted_ms", 0) * 1e6)}
+        calls = self.tool_calls()
+        if not self.stream:
+            message = {"content": "".join(self.content)}
+            if thinking := "".join(self.thinking):
+                message["thinking"] = thinking
+            if calls:
+                message["tool_calls"] = calls
+            return web.json_response(self.line(message, True, **stats))
+        if calls:
+            await self.write(self.line({"content": "", "tool_calls": calls}, False))
+        await self.write(self.line({"content": ""}, True, **stats))
+        await self.response.write_eof()
+        return self.response
+
+    async def fail(self, message, status=502):
+        """An error Home Assistant reports as a problem talking to the Ollama server."""
+        if self.response is None:
+            return web.json_response({"error": message}, status=status)
+        await self.response.write(json.dumps({"error": message}).encode() + b"\n")
+        await self.response.write_eof()
+        return self.response
 
 
 class Primer:
-    def __init__(self, upstream, models, state_file, interval, history_turns=1):
-        self.upstream, self.models, self.state_file, self.interval = upstream.rstrip("/"), models, state_file, interval
-        self.history_turns = history_turns  # None forwards the whole conversation
+    def __init__(self, upstream, state_file):
+        self.upstream, self.state_file = upstream.rstrip("/"), state_file
         self.session: aiohttp.ClientSession | None = None
-        self.inflight = 0
-        self.pending: asyncio.Task | None = None
-        self.last = self._load()  # {"model", "prefix", "options", "keep_alive"}
+        self.started = now_iso()
 
-    def _load(self):
-        try:
-            with open(self.state_file) as f:
-                return json.load(f)
-        except (OSError, ValueError):
-            return None
-
-    def _save(self):
+    def save(self, chat):
+        """Keep the last conversation request's model, instructions and tools, for tools/route_check.py."""
+        messages = chat.get("messages") or []
+        if not chat.get("tools") or not messages or messages[0].get("role") != "system":
+            return
         try:
             with open(self.state_file, "w") as f:
-                json.dump(self.last, f)
+                json.dump({"model": chat.get("model"), "system": messages[0].get("content") or "",
+                           "tools": chat["tools"], "options": chat.get("options") or {}}, f)
         except OSError as err:
             log.warning("cannot save %s: %s", self.state_file, err)
 
-    def primable(self, chat):
-        return isinstance(chat, dict) and any(str(chat.get("model", "")).startswith(m) for m in self.models)
+    def unreachable(self, request, err):
+        # llama-server is down or unreachable. Home Assistant retries on its own, so one line per request is enough.
+        log.warning("cannot reach llama-server for %s %s: %s", request.method, request.path, err,
+                    extra={"event": "unreachable", "method": request.method, "path": request.path})
+        return web.json_response({"error": f"cannot reach llama-server at {self.upstream}"}, status=502)
 
-    async def handle(self, request: web.Request):
-        body = await request.read()
-        chat = None
-        
-        if request.method == "POST" and request.path == "/api/chat":
-            try:
-                chat = json.loads(body)
-            except ValueError:
-                pass
-            if not self.primable(chat):
-                chat = None
-            elif self.history_turns is not None and trim_history(chat, self.history_turns):
-                log.debug("chat %s: trimmed history to %d messages", chat.get("model"), len(chat["messages"]))
-                body = json.dumps(chat).encode()
-
-        headers = {k: v for k, v in request.headers.items() if k.lower() not in HOP_HEADERS}
-        response = None
-        self.inflight += 1
+    async def chat(self, request: web.Request):
+        received = time.perf_counter()
         try:
-            async with self.session.request(
-                request.method,
-                self.upstream + str(request.rel_url),
-                data=body,
-                headers=headers,
-                timeout=aiohttp.ClientTimeout(total=None)
-            ) as up:
-                response = web.StreamResponse(status=up.status, headers={
-                    k: v for k, v in up.headers.items() if k.lower() not in HOP_HEADERS})
-                
-                await response.prepare(request)
-                watcher = ReplyWatcher() if chat is not None else None
+            chat = json.loads(await request.read())
+        except ValueError:
+            return web.json_response({"error": "the request body isn't JSON"}, status=400)
+        if not isinstance(chat, dict):
+            return web.json_response({"error": "the request body isn't a JSON object"}, status=400)
+        try:
+            body = to_openai(chat)
+        except Unsupported as err:
+            log.warning("chat %s refused: %s", chat.get("model"), err, extra={"event": "refused", "model": chat.get("model")})
+            return web.json_response({"error": str(err)}, status=400)
+        self.save(chat)
 
-                async for chunk in up.content.iter_any():
-                    await response.write(chunk)
-                    if watcher:
-                        watcher.feed(chunk)
-
-                await response.write_eof()
+        reply = Reply(request, chat.get("model"), body["stream"])
+        try:
+            async with self.session.post(self.upstream + "/v1/chat/completions", json=body,
+                                         timeout=aiohttp.ClientTimeout(total=None)) as up:
+                if up.status != 200:
+                    message = error_text(await up.text())
+                    log.warning("chat %s: llama-server answered HTTP %s: %s", chat.get("model"), up.status, message,
+                                extra={"event": "chat", "model": chat.get("model"), "status": up.status})
+                    return web.json_response({"error": message}, status=up.status)
+                if body["stream"]:
+                    async for event in events(up.content):
+                        await reply.feed(event)
+                else:
+                    await reply.feed(await up.json(content_type=None))
+            response = await reply.done(received)
         except aiohttp.ClientConnectorError as err:
-            # Ollama is down or unreachable. Home Assistant retries on its own, so one line per request is enough.
-            log.warning("cannot reach Ollama for %s %s: %s", request.method, request.path, err,
-                        extra={"event": "unreachable", "method": request.method, "path": request.path})
-            return web.Response(status=502, text=f"cannot reach Ollama at {self.upstream}")
+            return self.unreachable(request, err)
         except ConnectionResetError:
-            if response is None:  # reset while sending to Ollama, not by Home Assistant
+            if reply.response is None:  # reset by llama-server, not by Home Assistant
                 raise
             # Home Assistant hung up before the answer came back, usually its own timeout.
             log.info("%s %s: client went away before the answer", request.method, request.path,
                      extra={"event": "client_gone", "method": request.method, "path": request.path})
-            return response
-        finally:
-            self.inflight -= 1
+            return reply.response
+        except (aiohttp.ClientError, UpstreamError, ValueError) as err:
+            log.warning("chat %s failed: %s", chat.get("model"), str(err) or type(err).__name__,
+                        extra={"event": "chat", "model": chat.get("model"), "error": str(err) or type(err).__name__})
+            return await reply.fail(str(err) or type(err).__name__)
 
-        if watcher and up.status == 200:
-            self.after_chat(chat, watcher)
-
+        t = reply.timings
+        cached, calls = t.get("cache_n", 0), bool(reply.calls)
+        log.info("chat %s: %s new prompt tokens read in %.0f ms (%s cached), %s tokens generated in %.0f ms%s",
+                 chat.get("model"), t.get("prompt_n"), t.get("prompt_ms", 0), cached, t.get("predicted_n"),
+                 t.get("predicted_ms", 0), ", tool call" if calls else "",
+                 extra={"event": "chat", "model": chat.get("model"), "prompt_tokens": t.get("prompt_n"),
+                        "cached_tokens": cached, "prompt_ms": round(t.get("prompt_ms", 0)),
+                        "cache": "hit" if cached else "miss", "gen_tokens": t.get("predicted_n"),
+                        "gen_ms": round(t.get("predicted_ms", 0)), "tool_call": calls})
         return response
 
-    def after_chat(self, chat, watcher):
-        final = watcher.final or {}
-
-        if final:
-            ms = final.get("prompt_eval_duration", 0) / 1e6
-            gen_ms = final.get("eval_duration", 0) / 1e6
-            log.info("chat %s: prompt %s tokens read in %.0f ms (%s), %s tokens generated in %.0f ms%s",
-                     chat.get("model"), final.get("prompt_eval_count"), ms, "cache hit" if ms < 1000 else "MISS",
-                     final.get("eval_count"), gen_ms, ", tool call" if watcher.tool_calls else "",
-                     extra={"event": "chat", "model": chat.get("model"), "prompt_tokens": final.get("prompt_eval_count"),
-                            "prompt_ms": round(ms), "cache": "hit" if ms < 1000 else "miss",
-                            "gen_tokens": final.get("eval_count"), "gen_ms": round(gen_ms),
-                            "tool_call": watcher.tool_calls})
-        else:
-            log.debug("chat %s: no final reply seen", chat.get("model"))
-
-        prefix = system_prefix(chat.get("messages") or [], chat.get("tools") or [])
-
-        if prefix is None:
-            log.debug("chat %s: system turn not recognised, not priming", chat.get("model"))
-            return
-        self.last = {"model": chat["model"], "prefix": prefix, "options": chat.get("options") or {},
-                     "keep_alive": chat.get("keep_alive")}
-        self._save()
-        # A tool call means Home Assistant is about to send the next round; priming now would only
-        # make it wait. Prime once the answer is final.
-        if not watcher.tool_calls:
-            self.schedule()
-
-    def schedule(self):
-        if self.pending is None or self.pending.done():
-            self.pending = asyncio.create_task(self.prime())
-
-    async def prime(self):
-        # Let a request that is already on its way go first.
-        while self.inflight:
-            await asyncio.sleep(0.05)
-        if not self.last:
-            return
-        
-        last = self.last
-        options = {k: v for k, v in last["options"].items() if k == "num_ctx"}  # a different num_ctx reloads the model
-        request = {"model": last["model"], "prompt": last["prefix"], "raw": True, "stream": False,
-                   "options": {**options, "num_predict": 1, "temperature": 0}}
-        
-        if last.get("keep_alive") is not None:
-            request["keep_alive"] = last["keep_alive"]
-
-        start = time.perf_counter()
-
+    async def tags(self, request):
+        """The models llama-server serves, named by their --alias (or file path)."""
         try:
-            async with self.session.post(
-                self.upstream + "/api/generate",
-                json=request,
-                timeout=aiohttp.ClientTimeout(total=120)
-            ) as r:
-                result = await r.json(content_type=None)
+            async with self.session.get(self.upstream + "/v1/models", timeout=aiohttp.ClientTimeout(total=10)) as up:
+                names = [m["id"] for m in (await up.json(content_type=None)).get("data", [])]
+        except aiohttp.ClientConnectorError as err:
+            return self.unreachable(request, err)
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, KeyError, TypeError, AttributeError) as err:
+            log.warning("cannot list llama-server's models: %s", str(err) or type(err).__name__, extra={"event": "tags"})
+            return web.json_response({"error": "cannot list llama-server's models"}, status=502)
+        return web.json_response({"models": [
+            {"name": m, "model": m, "modified_at": self.started, "size": 0, "digest": hashlib.sha256(m.encode()).hexdigest(),
+             "details": {"format": "gguf", "family": "", "families": []}}
+            for m in names]})
 
-            if r.status != 200:
-                log.warning("prime returned HTTP %s: %s", r.status, result,
-                            extra={"event": "prime", "model": last["model"], "status": r.status})
-                return
-            
-            prompt_ms, total_ms = result.get("prompt_eval_duration", 0) / 1e6, (time.perf_counter() - start) * 1000
-            log.info("primed %s: %s tokens, read in %.0f ms (%.0f ms total)", last["model"],
-                     result.get("prompt_eval_count"), prompt_ms, total_ms,
-                     extra={"event": "prime", "model": last["model"], "prompt_tokens": result.get("prompt_eval_count"),
-                            "prompt_ms": round(prompt_ms), "total_ms": round(total_ms)})
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
-            # A timeout has no message of its own
-            log.warning("prime failed: %s", str(err) or type(err).__name__, extra={"event": "prime", "model": last["model"]})
+    async def version(self, request):
+        return web.json_response({"version": "0.0.0-llama-server"})
 
-    async def keep_warm(self):
-        # Re-prime now and then, in case something else used the model or Ollama restarted.
-        while True:
-            await asyncio.sleep(self.interval)
-            self.schedule()
+    async def root(self, request):
+        return web.Response(text="Ollama is running")
+
+    async def unsupported(self, request):
+        return web.json_response({"error": f"{request.method} {request.path} isn't supported in front of llama-server"},
+                                 status=404)
 
     async def start(self, app):
-        log.info("forwarding to %s, priming %s", self.upstream, ", ".join(self.models) or "nothing")
-        self.session = aiohttp.ClientSession(auto_decompress=False)
-        if self.last:
-            self.schedule()
-        if self.interval > 0:
-            app["keep_warm"] = asyncio.create_task(self.keep_warm())
+        log.info("translating for llama-server at %s", self.upstream)
+        self.session = aiohttp.ClientSession()
 
     async def stop(self, app):
-        if "keep_warm" in app:
-            app["keep_warm"].cancel()
         await self.session.close()
-
-
-def trim_history(chat, turns=1):
-    """Drop all but the last few turns, keeping the system turn and the latest question whole.
-
-    Home Assistant keeps a satellite's conversation going for 5 minutes, so each new question also
-    carries the earlier ones. Everything after the primed system turn is read at ~4 ms a token, so a
-    few turns of history cost several seconds. The kept earlier turns lose their tool calls and
-    results, which are most of their tokens, leaving each question and its answer so follow-ups like
-    "play it" still make sense. Returns True if anything was dropped.
-    """
-    messages = chat.get("messages") or []
-    users = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-    if len(users) < 2:
-        return False
-    
-    first = users[max(0, len(users) - 1 - turns)]
-    head = [m for m in messages[:users[0]] if m.get("role") == "system"]
-    earlier = [m for m in messages[first:users[-1]]
-               if m.get("role") == "user" or (m.get("role") == "assistant" and not m.get("tool_calls"))]
-    trimmed = head + earlier + messages[users[-1]:]
-    
-    if len(trimmed) == len(messages):
-        return False
-    chat["messages"] = trimmed
-
-    return True
-
-
-class ReplyWatcher:
-    """Reads Ollama's chat reply as it streams past: NDJSON when streaming, one object otherwise."""
-
-    def __init__(self):
-        self.buffer, self.final, self.tool_calls = b"", None, False
-
-    def feed(self, chunk):
-        self.buffer += chunk
-        *lines, self.buffer = self.buffer.split(b"\n")
-
-        for line in lines:
-            self.line(line)
-
-        # A non-streamed reply has no trailing newline.
-        if self.buffer.strip().endswith(b"}") and self.line(self.buffer):
-            self.buffer = b""
-
-    def line(self, line):
-        if not line.strip():
-            return
-        try:
-            d = json.loads(line)
-        except ValueError:
-            return
-        if (d.get("message") or {}).get("tool_calls"):
-            self.tool_calls = True
-        if d.get("done"):
-            self.final = d
-        return True
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     env = os.environ.get
-    p.add_argument("--upstream", default=env("OLLAMA_UPSTREAM", "http://127.0.0.1:11434"))
+    p.add_argument("--upstream", default=env("LLAMA_UPSTREAM", "http://127.0.0.1:8080"), help="llama-server's address")
     p.add_argument("--host", default=env("PRIMER_HOST", "0.0.0.0"))
     p.add_argument("--port", type=int, default=int(env("PRIMER_PORT", "11435")))
-    p.add_argument("--models", default=env("PRIMER_MODELS", "qwen3.5"), help="comma-separated model name prefixes to prime")
-    p.add_argument("--state", default=env("PRIMER_STATE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_prefix.json")))
-    p.add_argument("--interval", type=float, default=float(env("PRIMER_INTERVAL", "600")), help="seconds between keep-warm primes, 0 for none")
-    p.add_argument("--history-turns", type=int, default=int(env("PRIMER_HISTORY_TURNS", "1")), help="earlier questions and answers to keep")
-    p.add_argument("--keep-history", action="store_true", default=env("PRIMER_KEEP_HISTORY", "") not in ("", "0", "false"),
-                   help="forward earlier conversation turns untouched")
+    p.add_argument("--state", default=env("PRIMER_STATE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_request.json")))
     args = p.parse_args()
     logsetup.setup("ollama-primer", os.path.dirname(os.path.abspath(__file__)))
 
-    primer = Primer(args.upstream, [m.strip() for m in args.models.split(",") if m.strip()], args.state, args.interval,
-                    history_turns=None if args.keep_history else args.history_turns)
+    primer = Primer(args.upstream, args.state)
     app = web.Application(client_max_size=64 * 1024 * 1024)
-    app.router.add_route("*", "/{tail:.*}", primer.handle)
+    app.router.add_get("/", primer.root)
+    app.router.add_get("/api/tags", primer.tags)
+    app.router.add_get("/api/version", primer.version)
+    app.router.add_post("/api/chat", primer.chat)
+    app.router.add_route("*", "/{tail:.*}", primer.unsupported)
     app.on_startup.append(primer.start)
     app.on_cleanup.append(primer.stop)
     web.run_app(app, host=args.host, port=args.port, print=None)

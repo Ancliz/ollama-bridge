@@ -10,7 +10,7 @@ services:
         required: false
     environment:
       # Inside the container, 127.0.0.1 is the container itself. host.docker.internal is this machine.
-      OLLAMA_UPSTREAM: ${OLLAMA_UPSTREAM:-http://host.docker.internal:11434}
+      LLAMA_UPSTREAM: ${LLAMA_UPSTREAM:-http://host.docker.internal:8080}
       PRIMER_PORT: 11435
     extra_hosts:
       - host.docker.internal:host-gateway

@@ -19,7 +19,7 @@ htmlcov/
 .DS_Store
 
 # Runtime state written by primer.py
-last_prefix.json
+last_request.json
 
 # Each machine's own log config, and file sink output
 logging.json
