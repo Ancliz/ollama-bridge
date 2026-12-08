@@ -1,59 +1,65 @@
 # Ollama primer
 
-A pass-through proxy between Home Assistant and Ollama that keeps `qwen3.5:4b`'s prompt cache warm.
+An Ollama API in front of llama-server, so Home Assistant's Ollama integration can use a model that
+llama-server runs.
 
-qwen3.5 is a hybrid model, with recurrent layers and full attention on every fourth layer. Ollama can
-only resume from the exact end of an earlier prompt, not from any shared prefix. Home Assistant's
-prompt is about 4,400 tokens of tools and instructions followed by the question, so every new question
-re-read all of it. After each final answer the primer sends the unchanging system turn on its own,
-asking for one token. The next question then resumes from that point and reads only its own tokens.
+Home Assistant speaks Ollama's chat API and llama-server speaks OpenAI's. The primer translates each
+chat both ways: NDJSON replies to and from server-sent events, tool call arguments between objects
+and JSON strings, `think` to llama-server's `enable_thinking`, and Ollama's `options` to llama-server's
+request fields. It answers the other calls Home Assistant makes (`/`, `/api/tags` and `/api/version`)
+itself, and anything else, such as pulling a model, gets a 404.
 
-| New question, model loaded | Prompt read | First token |
+## Prompt caching
+
+Home Assistant's prompt is about 4,400 tokens of tools and instructions followed by the question.
+llama-server resumes each prompt from the longest part it has cached, so only the first question
+reads all of it, and each one after reads only its own tokens. With a 3,000-token system turn on a
+GTX 1660 running qwen3.5-35b-a3b:
+
+| Question | Prompt read | Time |
 | --- | --- | --- |
-| Without the primer | ~17 s | ~17.5 s |
-| With it | ~0.3 s | ~0.36 s |
+| First | 3,032 tokens | 11.6 s |
+| Each one after | 18 tokens, 3,015 from the cache | ~0.5 s |
 
-Every other request is forwarded untouched. A prime costs ~70 ms and runs after the answer has been
-sent. The first question after Home Assistant's prompt changes (an exposed entity, the prompt text, a
-tool) is still slow, and the prime that follows it takes as long again.
+The first question after Home Assistant's prompt changes (an exposed entity, the prompt text, a tool)
+is still slow. Earlier turns of a conversation are forwarded untouched: they extend the cached prompt,
+so they should cost little, while trimming them would change the prompt after the system turn every
+time. The log's `cached_tokens` shows whether they do.
 
-The system turn is rebuilt the way Ollama's `qwen3.5` renderer builds it (`qwen35_prefix.py`, matching
-Ollama 0.40.13). If an Ollama update changes that format, the log shows `MISS` on every chat, and
-nothing else breaks.
-
-## Conversation history
-
-Home Assistant keeps a satellite's conversation going for 5 minutes, so each new question also carries
-the earlier turns. Everything after the primed system turn is read at ~4 ms a token, so three or four
-turns of history added 5–7 s. The primer forwards the system turn, the previous question and answer
-(without their tool calls and results), and the latest question with its tool rounds. Older turns are
-dropped. `--history-turns N` keeps more, and `--keep-history` forwards everything untouched.
+The name is left from when this primed Ollama's cache, which could only resume from the exact end of
+an earlier prompt.
 
 ## Requirements
 
-- `num_ctx` above the prompt size. At 4096, Ollama truncates Home Assistant's prompt (every request
-  reads exactly 2050 tokens), which hides most of the tools from the model and stops caching.
-  Use 8192.
-- Only `qwen3.5` models are primed (`--models`). Others pass straight through.
+llama-server, started with:
+
+- `--alias <name>`: the model's name in Home Assistant, such as `qwen3.5:35b-a3b`. Without it the
+  name is the model file's path.
+- `-c 8192` or more, above Home Assistant's prompt size.
+- `-np 1`, so one conversation gets the whole context.
+- `--host 0.0.0.0` (or the machine's LAN address) when the primer runs on another machine.
+
+If tool calls come back as text instead of calls, also add `--jinja`. Images are refused.
 
 ## Run
 
 ```sh
-cp .env.example .env   # set OLLAMA_UPSTREAM etc.
+cp .env.example .env   # set LLAMA_UPSTREAM etc.
 docker compose up -d --build
 ```
 
 Settings come from `.env` (see `.env.example`). Inside the container `127.0.0.1` is the container
-itself, so an Ollama on the same machine is `http://host.docker.internal:11434` (the default). After
-changing `.env` or the code, run `docker compose up -d --build` again. The last system turn is kept
-in the `state` volume, so a restart primes straight away.
+itself, so a llama-server on the same machine is `http://host.docker.internal:8080` (the default).
+After changing `.env` or the code, run `docker compose up -d --build` again.
 
-Then add a second Ollama integration in Home Assistant with the URL `http://<this machine>:11435`, give
-its conversation agent the same settings (with `num_ctx` 8192), and choose it in the voice pipeline.
-The original integration is kept, so switching back takes one setting.
+Then add an Ollama integration in Home Assistant with the URL `http://<this machine>:11435`, choose the
+model llama-server serves, and choose its conversation agent in the voice pipeline. `num_ctx` and
+`keep_alive` have no effect, since llama-server sets its context at startup and keeps its model loaded.
 
-`docker compose logs -f` shows each chat's prompt time, marked `cache hit` or `MISS`, and each prime,
-as JSON lines; see [Logging](#logging) for reading them and sending them to Grafana.
+`docker compose logs -f` shows each chat's new and cached prompt tokens and its times as JSON lines;
+see [Logging](#logging) for reading them and sending them to Grafana. The last conversation request's
+model, instructions and tools are kept in `last_request.json` in the `state` volume, for the
+dispatcher's `tools/route_check.py`.
 
 ## Logging
 
@@ -88,9 +94,9 @@ While Loki or the syslog server is down, sending is retried, backing off to ever
 `service`, `host` and `level` plus your `labels`. Lines Loki refuses outright (a 4xx answer) are
 dropped instead of retried. Problems with a sink are reported on stderr.
 
-JSON lines carry each value as its own field, so Grafana can filter on them. Chats and primes have
-`event`, `model`, `prompt_tokens` and `prompt_ms`; chats add `cache`, `gen_tokens`, `gen_ms` and
-`tool_call`, and primes add `total_ms`. For example:
+JSON lines carry each value as its own field, so Grafana can filter on them. Chats have `event`,
+`model`, `prompt_tokens` (read this time), `cached_tokens`, `prompt_ms`, `cache` (`hit` when any of
+the prompt came from the cache), `gen_tokens`, `gen_ms` and `tool_call`. For example:
 `{service="ollama-primer"} | json | event="chat" | cache="miss"`.
 
 ### In Docker, with Grafana
@@ -119,5 +125,5 @@ same after each edit, since the file is mounted into the container.
 
 ```sh
 conda env create -p .venv -f environment.yml   # VS Code uses .venv for IntelliSense
-.venv/bin/python primer.py --upstream http://127.0.0.1:11434
+.venv/bin/python primer.py --upstream http://127.0.0.1:8080
 ```
