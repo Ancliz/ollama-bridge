@@ -61,6 +61,16 @@ see [Logging](#logging) for reading them and sending them to Grafana. The last c
 model, instructions and tools are kept in `last_request.json` in the `state` volume, for the
 dispatcher's `tools/route_check.py`.
 
+To see exactly what the model was given and what it did, set `PRIMER_KEEP_EXCHANGES` to a number in
+`.env`. Each chat's full request from Home Assistant, the model's reply (text, thinking and tool
+calls) and any error are then kept as one JSON file in `exchanges/` in the `state` volume, the newest
+that many of them. For example, the tools the model called and the text it said:
+
+```sh
+docker exec ollama-primer sh -c 'cat /data/exchanges/$(ls /data/exchanges | tail -1)' \
+  | jq '{asked: .received.messages[-1], said: .reply.content, called: .reply.tool_calls}'
+```
+
 ## Logging
 
 Logs go to one or more sinks, each with its own level, format and filters, set in `logging.json`

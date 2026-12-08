@@ -20,6 +20,7 @@ htmlcov/
 
 # Runtime state written by primer.py
 last_request.json
+exchanges/
 
 # Each machine's own log config, and file sink output
 logging.json

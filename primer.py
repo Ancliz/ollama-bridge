@@ -192,8 +192,10 @@ class Reply:
 
 
 class Primer:
-    def __init__(self, upstream, state_file):
-        self.upstream, self.state_file = upstream.rstrip("/"), state_file
+    def __init__(self, upstream, state_file, keep_exchanges=0):
+        self.upstream, self.state_file, self.keep_exchanges = upstream.rstrip("/"), state_file, keep_exchanges
+        self.exchanges = os.path.join(os.path.dirname(os.path.abspath(state_file)), "exchanges")
+        self.recorded = 0  # numbers exchanges kept within the same millisecond
         self.session: aiohttp.ClientSession | None = None
         self.started = now_iso()
 
@@ -208,6 +210,28 @@ class Primer:
                            "tools": chat["tools"], "options": chat.get("options") or {}}, f)
         except OSError as err:
             log.warning("cannot save %s: %s", self.state_file, err)
+
+    def record(self, chat, reply=None, error=None):
+        """Keep the request and what the model did with it, for debugging, with the newest
+        keep_exchanges kept."""
+        if not self.keep_exchanges:
+            return
+        record = {"time": now_iso(), "received": chat}
+        if reply is not None:
+            record["reply"] = {"content": "".join(reply.content), "thinking": "".join(reply.thinking),
+                               "tool_calls": reply.tool_calls(), "finish": reply.finish, "timings": reply.timings}
+        if error is not None:
+            record["error"] = error
+        try:
+            os.makedirs(self.exchanges, exist_ok=True)
+            self.recorded += 1
+            name = record["time"].replace(":", "").replace(".", "-") + f"-{self.recorded % 1000:03d}.json"
+            with open(os.path.join(self.exchanges, name), "w", encoding="utf-8") as f:
+                json.dump(record, f, indent=2, ensure_ascii=False)
+            for old in sorted(os.listdir(self.exchanges))[:-self.keep_exchanges]:
+                os.remove(os.path.join(self.exchanges, old))
+        except OSError as err:
+            log.warning("cannot keep the exchange in %s: %s", self.exchanges, err)
 
     def unreachable(self, request, err):
         # llama-server is down or unreachable. Home Assistant retries on its own, so one line per request is enough.
@@ -238,6 +262,7 @@ class Primer:
                     message = error_text(await up.text())
                     log.warning("chat %s: llama-server answered HTTP %s: %s", chat.get("model"), up.status, message,
                                 extra={"event": "chat", "model": chat.get("model"), "status": up.status})
+                    self.record(chat, error=f"HTTP {up.status}: {message}")
                     return web.json_response({"error": message}, status=up.status)
                 if body["stream"]:
                     async for event in events(up.content):
@@ -257,6 +282,7 @@ class Primer:
         except (aiohttp.ClientError, UpstreamError, ValueError) as err:
             log.warning("chat %s failed: %s", chat.get("model"), str(err) or type(err).__name__,
                         extra={"event": "chat", "model": chat.get("model"), "error": str(err) or type(err).__name__})
+            self.record(chat, reply, str(err) or type(err).__name__)
             return await reply.fail(str(err) or type(err).__name__)
 
         t = reply.timings
@@ -268,6 +294,7 @@ class Primer:
                         "cached_tokens": cached, "prompt_ms": round(t.get("prompt_ms", 0)),
                         "cache": "hit" if cached else "miss", "gen_tokens": t.get("predicted_n"),
                         "gen_ms": round(t.get("predicted_ms", 0)), "tool_call": calls})
+        self.record(chat, reply)
         return response
 
     async def tags(self, request):
@@ -310,10 +337,12 @@ def main():
     p.add_argument("--host", default=env("PRIMER_HOST", "0.0.0.0"))
     p.add_argument("--port", type=int, default=int(env("PRIMER_PORT", "11435")))
     p.add_argument("--state", default=env("PRIMER_STATE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_request.json")))
+    p.add_argument("--keep-exchanges", type=int, default=int(env("PRIMER_KEEP_EXCHANGES", "0")),
+                   help="keep this many of the latest requests and replies in exchanges/ next to the state file, for debugging")
     args = p.parse_args()
     logsetup.setup("ollama-primer", os.path.dirname(os.path.abspath(__file__)))
 
-    primer = Primer(args.upstream, args.state)
+    primer = Primer(args.upstream, args.state, args.keep_exchanges)
     app = web.Application(client_max_size=64 * 1024 * 1024)
     app.router.add_get("/", primer.root)
     app.router.add_get("/api/tags", primer.tags)
