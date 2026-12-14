@@ -71,6 +71,16 @@ docker exec ollama-primer sh -c 'cat /data/exchanges/$(ls /data/exchanges | tail
   | jq '{asked: .received.messages[-1], said: .reply.content, called: .reply.tool_calls}'
 ```
 
+## Telling the dispatcher
+
+With `PRIMER_DISPATCHER` set in `.env` to the dispatcher's address
+(`http://host.docker.internal:11437` for one on the same machine), each finished turn of a
+conversation is posted to its `/conversations/local`, after the reply has gone to Home Assistant:
+the question, the model's last reply (one without a tool call), the names of the tools it called on
+the way and which turn of the conversation it is. The dispatcher keeps the model's own answers in its
+conversation logs and leaves out house commands and questions handed to Claude. Only the outcome is
+logged here (`turn_told`, or `turn_not_told` with the error), never the text.
+
 ## Logging
 
 Logs go to one or more sinks, each with its own level, format and filters, set in `logging.json`

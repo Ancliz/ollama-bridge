@@ -8,6 +8,9 @@ translates /api/chat both ways and answers the other calls Home Assistant makes 
 llama-server resumes each prompt from the longest part it has cached, so Home Assistant's tools and
 instructions are read once and each new question reads only its own tokens. Unlike Ollama, it needs
 no priming for that.
+
+With a dispatcher to tell, each finished turn of a conversation (the model's last reply, with no tool
+call) is posted to it, so it can keep the model's answers in its conversation logs.
 """
 
 import argparse, asyncio, hashlib, json, logging, os, time
@@ -74,6 +77,20 @@ def to_openai(chat):
         body["chat_template_kwargs"] = {"enable_thinking": bool(chat["think"])}
     body.update({OPTIONS[k]: v for k, v in (chat.get("options") or {}).items() if k in OPTIONS})
     return body
+
+
+def turn(chat, reply):
+    """What the dispatcher is told of a finished turn: the question, the reply, the tools called on the
+    way (Home Assistant sends them back with their results) and which turn of the conversation it is.
+    None for a request that isn't a conversation, or a reply that isn't the turn's last."""
+    messages = chat.get("messages") or []
+    asked = [i for i, m in enumerate(messages) if m.get("role") == "user"]
+    content = "".join(reply.content).strip()
+    if not chat.get("tools") or not asked or reply.calls or not content:
+        return None
+    last = asked[-1]
+    tools = [(call.get("function") or {}).get("name") or "" for m in messages[last + 1:] for call in m.get("tool_calls") or []]
+    return {"question": messages[last].get("content") or "", "reply": content, "tools": tools, "turn": len(asked)}
 
 
 def model_id(name):
@@ -192,8 +209,10 @@ class Reply:
 
 
 class Primer:
-    def __init__(self, upstream, state_file, keep_exchanges=0):
+    def __init__(self, upstream, state_file, keep_exchanges=0, dispatcher=""):
         self.upstream, self.state_file, self.keep_exchanges = upstream.rstrip("/"), state_file, keep_exchanges
+        self.dispatcher = dispatcher.rstrip("/")
+        self.telling = set()  # posts to the dispatcher still going, kept so they aren't collected
         self.exchanges = os.path.join(os.path.dirname(os.path.abspath(state_file)), "exchanges")
         self.recorded = 0  # numbers exchanges kept within the same millisecond
         self.session: aiohttp.ClientSession | None = None
@@ -232,6 +251,27 @@ class Primer:
                 os.remove(os.path.join(self.exchanges, old))
         except OSError as err:
             log.warning("cannot keep the exchange in %s: %s", self.exchanges, err)
+
+    def tell(self, chat, reply):
+        """Post a finished turn to the dispatcher, in the background, so the answer isn't held up."""
+        if not self.dispatcher or (finished := turn(chat, reply)) is None:
+            return
+        task = asyncio.create_task(self.post_turn(finished))
+        self.telling.add(task)
+        task.add_done_callback(self.telling.discard)
+
+    async def post_turn(self, finished):
+        """Logs only the outcome, never the question or reply."""
+        try:
+            async with self.session.post(self.dispatcher + "/conversations/local", json=finished,
+                                         timeout=aiohttp.ClientTimeout(total=10)) as up:
+                outcome = (await up.json(content_type=None)).get("outcome") if up.status == 200 else f"HTTP {up.status}"
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, AttributeError) as err:
+            log.warning("cannot tell the dispatcher about a turn: %s", str(err) or type(err).__name__,
+                        extra={"event": "turn_not_told", "error": str(err) or type(err).__name__})
+            return
+        log.info("told the dispatcher about turn %s: %s", finished["turn"], outcome,
+                 extra={"event": "turn_told", "turn": finished["turn"], "outcome": outcome})
 
     def unreachable(self, request, err):
         # llama-server is down or unreachable. Home Assistant retries on its own, so one line per request is enough.
@@ -295,6 +335,7 @@ class Primer:
                         "cache": "hit" if cached else "miss", "gen_tokens": t.get("predicted_n"),
                         "gen_ms": round(t.get("predicted_ms", 0)), "tool_call": calls})
         self.record(chat, reply)
+        self.tell(chat, reply)
         return response
 
     async def tags(self, request):
@@ -327,6 +368,8 @@ class Primer:
         self.session = aiohttp.ClientSession()
 
     async def stop(self, app):
+        if self.telling:
+            await asyncio.wait(self.telling, timeout=10)
         await self.session.close()
 
 
@@ -339,10 +382,12 @@ def main():
     p.add_argument("--state", default=env("PRIMER_STATE", os.path.join(os.path.dirname(os.path.abspath(__file__)), "last_request.json")))
     p.add_argument("--keep-exchanges", type=int, default=int(env("PRIMER_KEEP_EXCHANGES", "0")),
                    help="keep this many of the latest requests and replies in exchanges/ next to the state file, for debugging")
+    p.add_argument("--dispatcher", default=env("PRIMER_DISPATCHER", ""),
+                   help="the dispatcher's address, to tell it each finished turn for its conversation logs; empty for none")
     args = p.parse_args()
     logsetup.setup("ollama-primer", os.path.dirname(os.path.abspath(__file__)))
 
-    primer = Primer(args.upstream, args.state, args.keep_exchanges)
+    primer = Primer(args.upstream, args.state, args.keep_exchanges, args.dispatcher)
     app = web.Application(client_max_size=64 * 1024 * 1024)
     app.router.add_get("/", primer.root)
     app.router.add_get("/api/tags", primer.tags)
