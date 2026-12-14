@@ -79,7 +79,9 @@ conversation is posted to its `/conversations/local`, after the reply has gone t
 the question, the model's last reply (one without a tool call), the names of the tools it called on
 the way and which turn of the conversation it is. The dispatcher keeps the model's own answers in its
 conversation logs and leaves out house commands and questions handed to Claude. Only the outcome is
-logged here (`turn_told`, or `turn_not_told` with the error), never the text.
+logged here (`turn_told`, or `turn_not_told` with the error), never the text. Requests with an
+`X-Route-Check: 1` header, which the dispatcher's routing check sends, aren't told, so test sentences
+don't end up in the logs.
 
 ## Logging
 

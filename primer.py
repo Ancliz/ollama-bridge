@@ -335,7 +335,8 @@ class Primer:
                         "cache": "hit" if cached else "miss", "gen_tokens": t.get("predicted_n"),
                         "gen_ms": round(t.get("predicted_ms", 0)), "tool_call": calls})
         self.record(chat, reply)
-        self.tell(chat, reply)
+        if request.headers.get("X-Route-Check") != "1":  # the dispatcher's routing check, not a conversation
+            self.tell(chat, reply)
         return response
 
     async def tags(self, request):
