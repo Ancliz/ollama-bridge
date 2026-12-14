@@ -83,6 +83,13 @@ logged here (`turn_told`, or `turn_not_told` with the error), never the text. Re
 `X-Route-Check: 1` header, which the dispatcher's routing check sends, aren't told, so test sentences
 don't end up in the logs.
 
+It also asks the dispatcher's `/recall` what the shared memory holds that each new question clearly
+refers to, waiting at most 300 ms, and adds that to the question in what llama-server reads. Home
+Assistant's request isn't changed. What was recalled for a question is kept (the latest 128), so every
+request of a turn, and the later turns of the conversation, give the model the same text and the
+prompt stays cached. It logs `recalled` with how many notes and how long it took, or `recall_failed`,
+never the question or the notes.
+
 ## Logging
 
 Logs go to one or more sinks, each with its own level, format and filters, set in `logging.json`

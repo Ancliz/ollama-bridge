@@ -10,10 +10,13 @@ instructions are read once and each new question reads only its own tokens. Unli
 no priming for that.
 
 With a dispatcher to tell, each finished turn of a conversation (the model's last reply, with no tool
-call) is posted to it, so it can keep the model's answers in its conversation logs.
+call) is posted to it, so it can keep the model's answers in its conversation logs. It also asks the
+dispatcher what the shared memory holds that each new question clearly refers to, and adds that to the
+question in what the model reads.
 """
 
 import argparse, asyncio, hashlib, json, logging, os, time
+from collections import OrderedDict
 from datetime import UTC, datetime
 
 import aiohttp
@@ -28,6 +31,13 @@ log = logging.getLogger("primer")
 OPTIONS = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "min_p": "min_p", "seed": "seed",
            "num_predict": "max_tokens", "stop": "stop", "repeat_penalty": "repeat_penalty",
            "presence_penalty": "presence_penalty", "frequency_penalty": "frequency_penalty"}
+
+
+# How long a question waits for the dispatcher to recall notes for it before going without
+RECALL_SECONDS = 0.3
+# Questions whose recalled notes are kept, so every request of a turn, and later turns of the
+# conversation, give the model the same text: the same prompt, which stays cached
+RECALLS_KEPT = 128
 
 
 class Unsupported(ValueError):
@@ -213,6 +223,7 @@ class Primer:
         self.upstream, self.state_file, self.keep_exchanges = upstream.rstrip("/"), state_file, keep_exchanges
         self.dispatcher = dispatcher.rstrip("/")
         self.telling = set()  # posts to the dispatcher still going, kept so they aren't collected
+        self.recalled = OrderedDict()  # question: what the dispatcher recalled for it, "" for nothing
         self.exchanges = os.path.join(os.path.dirname(os.path.abspath(state_file)), "exchanges")
         self.recorded = 0  # numbers exchanges kept within the same millisecond
         self.session: aiohttp.ClientSession | None = None
@@ -251,6 +262,43 @@ class Primer:
                 os.remove(os.path.join(self.exchanges, old))
         except OSError as err:
             log.warning("cannot keep the exchange in %s: %s", self.exchanges, err)
+
+    async def recall(self, chat, body):
+        """Add to each question in `body` (the request for llama-server) the notes the dispatcher recalls
+        for it, asking for the newest question if it hasn't been asked. `chat`, Home Assistant's own
+        request, is left as it is."""
+        if not self.dispatcher or not chat.get("tools"):
+            return
+        questions = [m for m in body["messages"] if m.get("role") == "user" and m.get("content")]
+        if not questions:
+            return
+        newest = questions[-1]["content"]
+        if newest not in self.recalled:
+            self.recalled[newest] = await self.ask_recall(newest)
+            while len(self.recalled) > RECALLS_KEPT:
+                self.recalled.popitem(last=False)
+        for m in questions:
+            note = self.recalled.get(m["content"])
+            if note:
+                m["content"] = f"{m['content']}\n\n{note}"
+
+    async def ask_recall(self, question):
+        """What the dispatcher recalls for a question, or "" if nothing, or if it doesn't answer in
+        RECALL_SECONDS. Logs how many notes and how long, never the question or the notes."""
+        began = time.perf_counter()
+        try:
+            async with self.session.post(self.dispatcher + "/recall", json={"question": question},
+                                         timeout=aiohttp.ClientTimeout(total=RECALL_SECONDS)) as up:
+                answer = await up.json(content_type=None) if up.status == 200 else {}
+            note, ids = answer.get("note") or "", answer.get("ids") or []
+        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError, AttributeError) as err:
+            log.warning("cannot recall notes for a question: %s", str(err) or type(err).__name__,
+                        extra={"event": "recall_failed", "error": str(err) or type(err).__name__})
+            return ""
+        ms = round((time.perf_counter() - began) * 1000)
+        log.info("recalled %d note(s) for a question in %d ms", len(ids), ms,
+                 extra={"event": "recalled", "notes": len(ids), "ms": ms})
+        return note if isinstance(note, str) else ""
 
     def tell(self, chat, reply):
         """Post a finished turn to the dispatcher, in the background, so the answer isn't held up."""
@@ -293,6 +341,7 @@ class Primer:
             log.warning("chat %s refused: %s", chat.get("model"), err, extra={"event": "refused", "model": chat.get("model")})
             return web.json_response({"error": str(err)}, status=400)
         self.save(chat)
+        await self.recall(chat, body)
 
         reply = Reply(request, chat.get("model"), body["stream"])
         try:
