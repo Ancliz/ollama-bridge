@@ -61,6 +61,11 @@ A job is a whole answer, with the tools it calls on the way. It's all kept in me
 the primer does, and what was asked or answered isn't in it. The dispatcher's routing check counts as busy,
 but not as the last job.
 
+A question in a conversation that's only about this ("is the LLM up?", "how long has the LLM been thinking?",
+"what model is the LLM running?") is answered by the primer itself, with the same sentences. The whole question
+has to be one it knows and name the model (or be "is it thinking?"), so anything else goes to the model. Each is
+logged as `answered_itself`, with which it was.
+
 ## Run
 
 ```sh

@@ -5,7 +5,7 @@ A job is a whole answer: the request for a question, and the ones that carry it 
 the tools the model called. Kept in memory, since a restart has nothing running. Only times, counts and
 why something failed are kept, never what was asked or answered."""
 
-import asyncio, hashlib, time
+import asyncio, hashlib, re, time
 from datetime import datetime
 
 import aiohttp
@@ -203,3 +203,33 @@ def say_failure(data):
 
 SAY = {"reachable": say_reachable, "doing": say_doing, "last": say_last, "running": say_running, "speed": say_speed,
        "model": say_model, "failure": say_failure}
+
+# The questions it's asked
+
+LLM = r"(?:(?:the|our|my|your) )?(?:(?:local|house) )?(?:llm|l l m|lm|language model|local model|llama server|llama)(?: server)?"
+NOW = r"(?: (?:right now|now|at the moment|currently|today))?"
+ABOUT = {name: [re.compile(p.replace("LLM", LLM) + NOW) for p in patterns] for name, patterns in {
+    "reachable": [r"(?:is|are) LLM (?:still )?(?:reachable|up|up and running|online|offline|down|alive|dead|available|there|ok|okay"
+                  r"|working|responding|loaded|running)",
+                  r"can (?:you|we|i) (?:reach|ping|get to) LLM", r"(?:check|ping) (?:on )?LLM", r"(?:what's|what is) LLM's status",
+                  r"(?:(?:what's|what is) )?the status of LLM", r"LLM status"],
+    "doing": [r"is LLM (?:still )?(?:thinking|busy|idle|doing anything)", r"is it (?:still )?(?:thinking|busy thinking)",
+              r"(?:what's|what is) LLM (?:doing|up to|working on)"],
+    "last": [r"when did LLM(?: last)? (?:start|begin|run|get)(?: (?:its|the|a))?(?: (?:last|latest|current))?(?: (?:job|question|request))?",
+             r"when did (?:its|LLM's) (?:last|latest|current) (?:job|question|request) (?:start|begin|run)",
+             r"when was (?:LLM last used|LLM's (?:last|latest) (?:job|question|request))"],
+    "running": [r"how long has LLM been (?:running|thinking|working|going|busy)", r"how long has it been thinking",
+                r"how long (?:has|did) (?:its|LLM's) (?:last|latest|current) (?:job|question|request|answer) (?:been (?:running|going)|take|run)"],
+    "speed": [r"how (?:fast|slow|quick) is LLM(?: running)?", r"what speed is LLM(?: running)?(?: at)?"],
+    "model": [r"(?:what|which) model is LLM(?: (?:running|using))?", r"(?:what|which) (?:llm|language model|local model) is (?:running|loaded)"],
+    "failure": [r"when did LLM last (?:fail|crash|break|go down)", r"has LLM (?:failed|crashed)(?: recently| lately)?"]
+}.items()}
+POLITE = re.compile(r"^(?:(?:hey|hi|ok|okay|please|so|and|can you tell me|could you tell me|do you know|tell me) )+| please$")
+
+
+def about(question):
+    """Which of SAY a question asks for, or None if it isn't about the model itself. Strict, since anything it
+    takes never reaches the model: the whole question has to match, and name the model or its job."""
+    words = re.sub(r"[^a-z0-9' ]+", " ", question.lower().replace("\u2019", "'"))
+    words = POLITE.sub("", " ".join(words.split()))
+    return next((name for name, patterns in ABOUT.items() if any(p.fullmatch(words) for p in patterns)), None)

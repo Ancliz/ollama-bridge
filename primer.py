@@ -14,7 +14,8 @@ call) is posted to it, so it can keep the model's answers in its conversation lo
 dispatcher what the shared memory holds that each new question clearly refers to, and adds that to the
 question in what the model reads.
 
-GET /status says what the model is doing, without asking it (see status.py).
+GET /status says what the model is doing, without asking it (see status.py). A question about that in a
+conversation is answered here too, so it's answered while the model is busy or down.
 """
 
 import argparse, asyncio, hashlib, json, logging, os, time
@@ -25,7 +26,7 @@ import aiohttp
 from aiohttp import web
 
 import logsetup
-from status import Activity, check
+from status import Activity, about, check
 
 log = logging.getLogger("primer")
 
@@ -347,6 +348,8 @@ class Primer:
             log.warning("chat %s refused: %s", chat.get("model"), err, extra={"event": "refused", "model": chat.get("model")})
             return web.json_response({"error": str(err)}, status=400)
         self.save(chat)
+        if answer := await self.answer_itself(request, chat, body["stream"], received):
+            return answer
         reply = Reply(request, chat.get("model"), body["stream"])
         test = request.headers.get("X-Route-Check") == "1"  # the dispatcher's routing check, not a conversation
         work = self.activity.start(chat, reply, test)
@@ -424,6 +427,24 @@ class Primer:
 
     async def version(self, request):
         return web.json_response({"version": "0.0.0-llama-server"})
+
+    async def answer_itself(self, request, chat, stream, received):
+        """The answer to a question about the model itself ("is the LLM busy?"), without the model, or None for
+        anything else. Logs which it was, never the question."""
+        messages = chat.get("messages") or []
+        if not chat.get("tools") or not messages or messages[-1].get("role") != "user":
+            return None
+        if request.headers.get("X-Route-Check") == "1" or (name := about(str(messages[-1].get("content") or ""))) is None:
+            return None
+        said = (await self.report())["say"][name]
+        log.info("answered a question about the model without it: %s", name, extra={"event": "answered_itself", "about": name})
+        return await self.say(request, chat, stream, received, said)
+
+    async def say(self, request, chat, stream, received, text):
+        """Reply with `text`, as if the model had. It isn't told to the dispatcher, whose logs are for answers."""
+        reply = Reply(request, chat.get("model"), stream)
+        await reply.feed({"choices": [{"message": {"content": text}}]})
+        return await reply.done(received)
 
     async def status(self, request):
         """What the model is doing and how its last job went, with sentences to say (see status.py)."""
