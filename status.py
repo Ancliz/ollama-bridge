@@ -119,7 +119,7 @@ async def check(session, upstream):
     return server, model, busy
 
 
-# The sentences
+# The sentences. None starts with yes or no, since "is it up?", "is it down?" and "what's it doing?" share them
 
 def length(seconds):
     """A stretch of time as it's said: "8 seconds", "2 minutes", "3 hours"."""
@@ -149,18 +149,18 @@ def say_doing(data):
     if data["busy"]:
         stage, more = STAGES[data["busy"]["stage"]], data["busy"]["waiting"]
         waiting = f" {more} more {'is' if more == 1 else 'are'} waiting." if more else ""
-        return f"Yes, it's {stage}. It's been going for {length(data['busy']['seconds'])}.{waiting}"
+        return f"It's {stage}. It's been going for {length(data['busy']['seconds'])}.{waiting}"
     if data["elsewhere"]:
         return "It's busy with something that didn't come from Home Assistant."
-    return not_up(data) or "No, the language model is idle."
+    return not_up(data) or "The language model is idle."
 
 
 def say_reachable(data):
     if problem := not_up(data):
         return problem
     if data["busy"]:
-        return f"Yes, the language model is up, and {STAGES[data['busy']['stage']]}."
-    return "Yes, the language model is up" + (", and busy." if data["elsewhere"] else " and idle.")
+        return f"The language model is up, and {STAGES[data['busy']['stage']]}."
+    return "The language model is up" + (", and busy." if data["elsewhere"] else " and idle.")
 
 
 def say_last(data):
@@ -216,6 +216,7 @@ ABOUT = {name: [re.compile(p.replace("LLM", LLM) + NOW) for p in patterns] for n
     "doing": [r"is LLM (?:still )?(?:thinking|busy|idle|doing anything)", r"is it (?:still )?(?:thinking|busy thinking)",
               r"(?:what's|what is) LLM (?:doing|up to|working on)"],
     "last": [r"when did LLM(?: last)? (?:start|begin|run|get)(?: (?:its|the|a))?(?: (?:last|latest|current))?(?: (?:job|question|request))?",
+             r"when did it (?:last )?(?:start|begin|run|get) (?:its|the|a) (?:last |latest |current )?(?:job|question|request)",
              r"when did (?:its|LLM's) (?:last|latest|current) (?:job|question|request) (?:start|begin|run)",
              r"when was (?:LLM last used|LLM's (?:last|latest) (?:job|question|request))"],
     "running": [r"how long has LLM been (?:running|thinking|working|going|busy)", r"how long has it been thinking",

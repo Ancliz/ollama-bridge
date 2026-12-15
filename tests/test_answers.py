@@ -15,11 +15,12 @@ from status import about
     ("hey, can you tell me, is the local LLM working?", "reachable"), ("What's the status of the LLM?", "reachable"),
     ("Is it thinking?", "doing"), ("is the LLM still busy?", "doing"), ("What’s the LLM doing?", "doing"),
     ("When did the LLM start its last job?", "last"), ("when was the LLM last used", "last"),
+    ("When did it start its last job?", "last"), ("is the LLM idle?", "doing"),
     ("How long has its last job been running?", "running"), ("how long has the LLM been running", "running"),
     ("how long did the LLM's last answer take?", "running"), ("How fast is the LLM?", "speed"),
     ("what model is the LLM running?", "model"), ("when did the LLM last fail?", "failure"),
     # For the model: not about it, or not only
-    ("is it raining?", None), ("is it on?", None), ("is the model railway on?", None), ("is the garage door up?", None),
+    ("is it raining?", None), ("is it on?", None), ("when did it start?", None), ("when did it start raining?", None), ("is the model railway on?", None), ("is the garage door up?", None),
     ("how long has it been running?", None), ("how long has the washing machine been running?", None),
     ("is the LLM up and turn off the lights", None), ("what is a language model?", None), ("what are you thinking?", None),
     ("when did the last job start?", None), ("is the llama farm open?", None), ("is Claude thinking?", None), ("", None)
@@ -43,7 +44,7 @@ def test_it_answers_while_the_model_is_busy(house, stream, caplog):
         return got, len(h.llama.asked), await h.status()
 
     (code, text, lines), asked, after = house(steps)
-    assert code == 200 and text.startswith("Yes, it's thinking.") and lines[-1]["done"] is True
+    assert code == 200 and text.startswith("It's thinking.") and lines[-1]["done"] is True
     assert asked == 1 and after["last"]["outcome"] == "answered"  # the question itself isn't a job
     logged = [r for r in caplog.records if getattr(r, "event", "") == "answered_itself"]
     assert [r.about for r in logged] == ["doing"]

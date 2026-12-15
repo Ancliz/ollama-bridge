@@ -19,8 +19,8 @@ def test_idle_then_an_answer(house):
 
     before, after = house(steps)
     assert before["server"] == "up" and before["model"] == "tiny:1b" and before["busy"] is None and before["last"] is None
-    assert before["say"]["reachable"] == "Yes, the language model is up and idle."
-    assert before["say"]["doing"] == "No, the language model is idle."
+    assert before["say"]["reachable"] == "The language model is up and idle."
+    assert before["say"]["doing"] == "The language model is idle."
     assert before["say"]["last"] == "It hasn't had a job since the primer started, under a second ago."
     assert before["say"]["failure"].startswith("It hasn't failed since the primer started")
     assert after["last"]["outcome"] == "answered" and not after["last"]["running"]
@@ -53,8 +53,8 @@ def test_each_stage_while_it_works(house):
     stages, seen, after = house(steps)
     assert stages == ["reading", "thinking", "answering"] and after["busy"] is None
     assert seen[0]["busy"]["waiting"] == 1
-    assert seen[1]["say"]["doing"] == "Yes, it's thinking. It's been going for under a second. 1 more is waiting."
-    assert seen[1]["say"]["reachable"] == "Yes, the language model is up, and thinking."
+    assert seen[1]["say"]["doing"] == "It's thinking. It's been going for under a second. 1 more is waiting."
+    assert seen[1]["say"]["reachable"] == "The language model is up, and thinking."
     assert seen[1]["say"]["last"].endswith("It's still going.")
 
 
@@ -73,7 +73,7 @@ def test_a_tools_result_carries_the_same_job_on(house, monkeypatch):
         return during, same, h.primer.activity.last.began == began, await h.status()
 
     during, same, still, after = house(steps)
-    assert during["busy"]["stage"] == "tool" and during["say"]["doing"].startswith("Yes, it's waiting on a tool.")
+    assert during["busy"]["stage"] == "tool" and during["say"]["doing"].startswith("It's waiting on a tool.")
     assert same and not still and after["busy"] is None
 
 
