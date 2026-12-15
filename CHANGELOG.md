@@ -9,6 +9,11 @@
 - Questions about the model itself, such as "is the LLM busy?", are answered without it, so they're answered
   while it's busy or down.
 
+### Fixed
+
+- With llama-server down or still loading, a conversation is told so in words rather than ending in an error,
+  and within 3 seconds if its machine is off. The routing check and requests without tools still get the error.
+
 ## 0.1.0 - 2026-12-15
 
 The first version with a number. What came before it is listed by date.

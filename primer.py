@@ -41,6 +41,12 @@ OPTIONS = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "mi
 
 # How long a question waits for the dispatcher to recall notes for it before going without
 RECALL_SECONDS = 0.3
+# How long to wait for a connection to llama-server: a machine that's off doesn't refuse one, so without
+# this a question would hang
+CONNECT_SECONDS = 3
+# Said to a conversation, which would otherwise end in an error
+DOWN = "The language model isn't reachable right now."
+LOADING = "The language model is still loading. Try again in a minute."
 # Questions whose recalled notes are kept, so every request of a turn, and later turns of the
 # conversation, give the model the same text: the same prompt, which stays cached
 RECALLS_KEPT = 128
@@ -353,17 +359,20 @@ class Primer:
         reply = Reply(request, chat.get("model"), body["stream"])
         test = request.headers.get("X-Route-Check") == "1"  # the dispatcher's routing check, not a conversation
         work = self.activity.start(chat, reply, test)
+        talking = bool(chat.get("tools")) and not test
         outcome, why = "failed", "something went wrong in the primer"
         try:
             await self.recall(chat, body)
             async with self.session.post(self.upstream + "/v1/chat/completions", json=body,
-                                         timeout=aiohttp.ClientTimeout(total=None)) as up:
+                                         timeout=aiohttp.ClientTimeout(total=None, sock_connect=CONNECT_SECONDS)) as up:
                 if up.status != 200:
                     message = error_text(await up.text())
                     log.warning("chat %s: llama-server answered HTTP %s: %s", chat.get("model"), up.status, message,
                                 extra={"event": "chat", "model": chat.get("model"), "status": up.status})
                     why = "it was still loading" if up.status == 503 else f"llama-server answered with error {up.status}"
                     self.record(chat, error=f"HTTP {up.status}: {message}")
+                    if up.status == 503 and talking:
+                        return await self.say(request, chat, body["stream"], received, LOADING)
                     return web.json_response({"error": message}, status=up.status)
                 if body["stream"]:
                     async for event in events(up.content):
@@ -372,9 +381,10 @@ class Primer:
                     await reply.feed(await up.json(content_type=None))
             response = await reply.done(received)
             outcome = "tool" if reply.calls else "answered"
-        except aiohttp.ClientConnectorError as err:
+        except (aiohttp.ClientConnectorError, aiohttp.ConnectionTimeoutError) as err:
             why = "it couldn't be reached"
-            return self.unreachable(request, err)
+            error = self.unreachable(request, err)
+            return await self.say(request, chat, body["stream"], received, DOWN) if talking else error
         except ConnectionResetError:
             if reply.response is None:  # reset by llama-server, not by Home Assistant
                 why = "llama-server broke off"

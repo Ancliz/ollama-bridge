@@ -4,6 +4,8 @@ import asyncio, logging
 
 import pytest
 
+import primer
+
 from conftest import until
 from status import about
 
@@ -65,3 +67,36 @@ def test_the_model_gets_the_rest(house):
                  (await h.ask("is the LLM up?", headers={"X-Route-Check": "1"}))[1]]
         return none, texts, len(h.llama.asked)
     assert house(steps) == (0, ["Hello."] * 3, 3)
+
+def test_a_conversation_is_told_the_model_is_down_and_the_rest_get_an_error(house):
+    async def steps(h):
+        h.llama.error = 503
+        loading = await h.ask()
+        h.llama.error = 500
+        broken = (await h.ask())[0]
+        await h.stop_llama()
+        down = [(await h.ask(stream=s))[:2] for s in (True, False)]
+        others = [(await h.ask(tools=False))[0], (await h.ask(headers={"X-Route-Check": "1"}))[0]]
+        return loading[:2], broken, down, others, await h.status()
+
+    loading, broken, down, others, after = house(steps)
+    assert loading == (200, primer.LOADING) and broken == 500
+    assert down == [(200, primer.DOWN)] * 2 and others == [502, 502]
+    assert after["last"]["outcome"] == "failed" and after["failure"]["why"] == "it couldn't be reached"
+
+
+def test_a_machine_that_is_off_is_given_up_on(house, monkeypatch):
+    monkeypatch.setattr(primer, "CONNECT_SECONDS", 0.2)
+
+    async def steps(h):
+        loop = asyncio.get_running_loop()
+        connect = loop.sock_connect
+
+        async def silent(sock, address):
+            if address[0] == "192.0.2.1":
+                await asyncio.sleep(5)
+            await connect(sock, address)
+        monkeypatch.setattr(loop, "sock_connect", silent)
+        h.primer.upstream = "http://192.0.2.1:8080"  # an address no one has
+        return (await h.ask())[:2]
+    assert house(steps) == (200, primer.DOWN)

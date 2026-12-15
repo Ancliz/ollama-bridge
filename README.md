@@ -66,6 +66,9 @@ A question in a conversation that's only about this ("is the LLM up?", "how long
 has to be one it knows and name the model (or be "is it thinking?"), so anything else goes to the model. Each is
 logged as `answered_itself`, with which it was.
 
+If llama-server can't be reached within 3 seconds, or is still loading its model, a conversation gets a sentence
+saying so as its answer. Other requests get an error, as Ollama would give.
+
 ## Run
 
 ```sh
