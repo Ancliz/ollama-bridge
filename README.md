@@ -7,7 +7,8 @@ Home Assistant speaks Ollama's chat API and llama-server speaks OpenAI's. The pr
 chat both ways: NDJSON replies to and from server-sent events, tool call arguments between objects
 and JSON strings, `think` to llama-server's `enable_thinking`, and Ollama's `options` to llama-server's
 request fields. It answers the other calls Home Assistant makes (`/`, `/api/tags` and `/api/version`)
-itself, and anything else, such as pulling a model, gets a 404.
+itself, and anything else, such as pulling a model, gets a 404. It also says [how the model is](#status),
+and answers questions about that itself.
 
 ## Prompt caching
 
@@ -167,6 +168,17 @@ JSON lines carry each value as its own field, so Grafana can filter on them. Cha
 the prompt came from the cache), `gen_tokens`, `gen_ms` and `tool_call`. For example:
 `{service="ollama-primer"} | json | event="chat" | cache="miss"`.
 
+| `event` | Level | Fields |
+| --- | --- | --- |
+| `chat` | info, or warning if it failed | Those above, or `status` or `error` |
+| `refused` | warning | `model`: a chat with something that isn't supported, such as an image |
+| `unreachable` | warning | `method`, `path`: llama-server couldn't be reached |
+| `client_gone` | info | `method`, `path`: Home Assistant hung up before the answer |
+| `tags` | warning | llama-server's models couldn't be listed |
+| `answered_itself` | info | `about`: a question about the model, answered without it |
+| `turn_told`, `turn_not_told` | info, warning | `turn` and `outcome`, or `error` |
+| `recalled`, `recall_failed` | info, warning | `notes` and `ms`, or `error` |
+
 ### In Docker, with Grafana
 
 `logging.docker.json`, the default in Docker, writes JSON lines to stdout and nothing else. Docker
@@ -191,7 +203,11 @@ same after each edit, since the file is mounted into the container.
 
 ## Development
 
+`primer.py` is the service, `status.py` what it knows of the model's work and the questions it answers itself, and
+`logsetup.py` is shared, unchanged, with the other services.
+
 ```sh
 conda env create -p .venv -f environment.yml   # VS Code uses .venv for IntelliSense
 .venv/bin/python primer.py --upstream http://127.0.0.1:8080
+.venv/bin/python -m pytest                     # against a fake llama-server
 ```
