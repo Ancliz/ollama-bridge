@@ -26,6 +26,8 @@ import logsetup
 
 log = logging.getLogger("primer")
 
+VERSION = "0.1.0"
+
 # Ollama's options with a llama-server request field of their own. The rest, such as num_ctx, are
 # llama-server's startup settings.
 OPTIONS = {"temperature": "temperature", "top_p": "top_p", "top_k": "top_k", "min_p": "min_p", "seed": "seed",
@@ -414,7 +416,7 @@ class Primer:
                                  status=404)
 
     async def start(self, app):
-        log.info("translating for llama-server at %s", self.upstream)
+        log.info("ollama-primer %s translating for llama-server at %s", VERSION, self.upstream)
         self.session = aiohttp.ClientSession()
 
     async def stop(self, app):
