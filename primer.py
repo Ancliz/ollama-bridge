@@ -462,7 +462,7 @@ class Primer:
 
     async def report(self):
         server, model, busy = await check(self.session, self.upstream)
-        return self.activity.report(server, model, busy)
+        return {"version": VERSION, **self.activity.report(server, model, busy)}
 
     async def root(self, request):
         return web.Response(text="Ollama is running")

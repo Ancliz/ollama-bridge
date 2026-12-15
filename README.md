@@ -41,6 +41,16 @@ llama-server, started with:
 
 If tool calls come back as text instead of calls, also add `--jinja`. Images are refused.
 
+## Works with
+
+| | Version | Without it |
+| --- | --- | --- |
+| llama-server | Any with `/v1/chat/completions` and `/health` | Nothing to answer with |
+| [dispatcher](../dispatcher) | 0.5.0 or later, with `PRIMER_DISPATCHER` set | Optional: the primer runs alone, without the notes it recalls for questions, and nothing keeps the model's answers |
+
+The other way round, a dispatcher that answers "is the LLM reachable?" needs a primer with `/status`, which came
+after 0.1.0.
+
 ## Status
 
 `GET /status` says how the model is without asking it, so it works while the model is busy or down. The
@@ -48,6 +58,7 @@ dispatcher uses it to answer "is the LLM reachable?" and "is it thinking?" by vo
 
 | Field | |
 | --- | --- |
+| `version` | The primer's version |
 | `server` | `up`, `loading` or `unreachable`, from llama-server's `/health`, within 2 seconds |
 | `model` | The model llama-server says it has, or null |
 | `busy` | What it's doing: `stage` (`reading`, `thinking`, `answering`, or `tool` while Home Assistant runs one), `seconds` so far, and how many more requests are `waiting`; or null |

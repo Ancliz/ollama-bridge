@@ -5,7 +5,8 @@
 ### Added
 
 - `GET /status`: whether llama-server is reachable, what the model is doing and for how long, how its last job
-  went, how fast it was and when it last failed, as numbers and as sentences to say.
+  went, how fast it was and when it last failed, as numbers and as sentences to say, with
+  the primer's version.
 - Questions about the model itself, such as "is the LLM busy?", are answered without it, so they're answered
   while it's busy or down.
 

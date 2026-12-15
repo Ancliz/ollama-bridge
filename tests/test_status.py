@@ -4,7 +4,7 @@ import asyncio, time
 
 import pytest
 
-import status
+import primer, status
 from conftest import until
 
 RESULT = [{"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "HassTurnOff", "arguments": {}}}]},
@@ -18,6 +18,7 @@ def test_idle_then_an_answer(house):
         return before, await h.status()
 
     before, after = house(steps)
+    assert before["version"] == primer.VERSION
     assert before["server"] == "up" and before["model"] == "tiny:1b" and before["busy"] is None and before["last"] is None
     assert before["say"]["reachable"] == "The language model is up and idle."
     assert before["say"]["doing"] == "The language model is idle."
