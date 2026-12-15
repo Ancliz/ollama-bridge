@@ -13,6 +13,8 @@ With a dispatcher to tell, each finished turn of a conversation (the model's las
 call) is posted to it, so it can keep the model's answers in its conversation logs. It also asks the
 dispatcher what the shared memory holds that each new question clearly refers to, and adds that to the
 question in what the model reads.
+
+GET /status says what the model is doing, without asking it (see status.py).
 """
 
 import argparse, asyncio, hashlib, json, logging, os, time
@@ -23,6 +25,7 @@ import aiohttp
 from aiohttp import web
 
 import logsetup
+from status import Activity, check
 
 log = logging.getLogger("primer")
 
@@ -230,6 +233,7 @@ class Primer:
         self.recorded = 0  # numbers exchanges kept within the same millisecond
         self.session: aiohttp.ClientSession | None = None
         self.started = now_iso()
+        self.activity = Activity()
 
     def save(self, chat):
         """Keep the last conversation request's model, instructions and tools, for tools/route_check.py."""
@@ -343,16 +347,19 @@ class Primer:
             log.warning("chat %s refused: %s", chat.get("model"), err, extra={"event": "refused", "model": chat.get("model")})
             return web.json_response({"error": str(err)}, status=400)
         self.save(chat)
-        await self.recall(chat, body)
-
         reply = Reply(request, chat.get("model"), body["stream"])
+        test = request.headers.get("X-Route-Check") == "1"  # the dispatcher's routing check, not a conversation
+        work = self.activity.start(chat, reply, test)
+        outcome, why = "failed", "something went wrong in the primer"
         try:
+            await self.recall(chat, body)
             async with self.session.post(self.upstream + "/v1/chat/completions", json=body,
                                          timeout=aiohttp.ClientTimeout(total=None)) as up:
                 if up.status != 200:
                     message = error_text(await up.text())
                     log.warning("chat %s: llama-server answered HTTP %s: %s", chat.get("model"), up.status, message,
                                 extra={"event": "chat", "model": chat.get("model"), "status": up.status})
+                    why = "it was still loading" if up.status == 503 else f"llama-server answered with error {up.status}"
                     self.record(chat, error=f"HTTP {up.status}: {message}")
                     return web.json_response({"error": message}, status=up.status)
                 if body["stream"]:
@@ -361,20 +368,30 @@ class Primer:
                 else:
                     await reply.feed(await up.json(content_type=None))
             response = await reply.done(received)
+            outcome = "tool" if reply.calls else "answered"
         except aiohttp.ClientConnectorError as err:
+            why = "it couldn't be reached"
             return self.unreachable(request, err)
         except ConnectionResetError:
             if reply.response is None:  # reset by llama-server, not by Home Assistant
+                why = "llama-server broke off"
                 raise
+            outcome = "gone"
             # Home Assistant hung up before the answer came back, usually its own timeout.
             log.info("%s %s: client went away before the answer", request.method, request.path,
                      extra={"event": "client_gone", "method": request.method, "path": request.path})
             return reply.response
+        except asyncio.CancelledError:
+            outcome = "gone"
+            raise
         except (aiohttp.ClientError, UpstreamError, ValueError) as err:
+            why = "its answer broke off"
             log.warning("chat %s failed: %s", chat.get("model"), str(err) or type(err).__name__,
                         extra={"event": "chat", "model": chat.get("model"), "error": str(err) or type(err).__name__})
             self.record(chat, reply, str(err) or type(err).__name__)
             return await reply.fail(str(err) or type(err).__name__)
+        finally:
+            self.activity.end(work, outcome, why)
 
         t = reply.timings
         cached, calls = t.get("cache_n", 0), bool(reply.calls)
@@ -386,7 +403,7 @@ class Primer:
                         "cache": "hit" if cached else "miss", "gen_tokens": t.get("predicted_n"),
                         "gen_ms": round(t.get("predicted_ms", 0)), "tool_call": calls})
         self.record(chat, reply)
-        if request.headers.get("X-Route-Check") != "1":  # the dispatcher's routing check, not a conversation
+        if not test:
             self.tell(chat, reply)
         return response
 
@@ -408,6 +425,14 @@ class Primer:
     async def version(self, request):
         return web.json_response({"version": "0.0.0-llama-server"})
 
+    async def status(self, request):
+        """What the model is doing and how its last job went, with sentences to say (see status.py)."""
+        return web.json_response(await self.report())
+
+    async def report(self):
+        server, model, busy = await check(self.session, self.upstream)
+        return self.activity.report(server, model, busy)
+
     async def root(self, request):
         return web.Response(text="Ollama is running")
 
@@ -425,6 +450,19 @@ class Primer:
         await self.session.close()
 
 
+def make_app(primer):
+    app = web.Application(client_max_size=64 * 1024 * 1024)
+    app.router.add_get("/", primer.root)
+    app.router.add_get("/status", primer.status)
+    app.router.add_get("/api/tags", primer.tags)
+    app.router.add_get("/api/version", primer.version)
+    app.router.add_post("/api/chat", primer.chat)
+    app.router.add_route("*", "/{tail:.*}", primer.unsupported)
+    app.on_startup.append(primer.start)
+    app.on_cleanup.append(primer.stop)
+    return app
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     env = os.environ.get
@@ -440,15 +478,7 @@ def main():
     logsetup.setup("ollama-primer", os.path.dirname(os.path.abspath(__file__)))
 
     primer = Primer(args.upstream, args.state, args.keep_exchanges, args.dispatcher)
-    app = web.Application(client_max_size=64 * 1024 * 1024)
-    app.router.add_get("/", primer.root)
-    app.router.add_get("/api/tags", primer.tags)
-    app.router.add_get("/api/version", primer.version)
-    app.router.add_post("/api/chat", primer.chat)
-    app.router.add_route("*", "/{tail:.*}", primer.unsupported)
-    app.on_startup.append(primer.start)
-    app.on_cleanup.append(primer.stop)
-    web.run_app(app, host=args.host, port=args.port, print=None)
+    web.run_app(make_app(primer), host=args.host, port=args.port, print=None)
 
 
 if __name__ == "__main__":

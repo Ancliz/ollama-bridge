@@ -18,6 +18,8 @@ services:
       - ${PRIMER_PORT:-11435}:11435
     volumes:
       - state:/data
+      # This machine's time zone, for saying when something was
+      - /etc/localtime:/etc/localtime:ro
       # The log config: logging.docker.json logs JSON to stdout for Alloy. Set LOG_CONFIG_FILE in .env to use your own
       - ${LOG_CONFIG_FILE:-./logging.docker.json}:/app/logging.json:ro
     logging:

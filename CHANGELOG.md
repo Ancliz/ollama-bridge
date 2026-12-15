@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `GET /status`: whether llama-server is reachable, what the model is doing and for how long, how its last job
+  went, how fast it was and when it last failed, as numbers and as sentences to say.
+
 ## 0.1.0 - 2026-12-15
 
 The first version with a number. What came before it is listed by date.

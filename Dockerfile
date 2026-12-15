@@ -4,7 +4,7 @@ ENV PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1 PRIMER_STATE=/data/last_request
 WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
-COPY primer.py logsetup.py ./
+COPY primer.py status.py logsetup.py ./
 
 RUN useradd --system app && mkdir /data && chown app /data
 USER app

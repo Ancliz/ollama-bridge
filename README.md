@@ -41,6 +41,26 @@ llama-server, started with:
 
 If tool calls come back as text instead of calls, also add `--jinja`. Images are refused.
 
+## Status
+
+`GET /status` says how the model is without asking it, so it works while the model is busy or down. The
+dispatcher uses it to answer "is the LLM reachable?" and "is it thinking?" by voice.
+
+| Field | |
+| --- | --- |
+| `server` | `up`, `loading` or `unreachable`, from llama-server's `/health`, within 2 seconds |
+| `model` | The model llama-server says it has, or null |
+| `busy` | What it's doing: `stage` (`reading`, `thinking`, `answering`, or `tool` while Home Assistant runs one), `seconds` so far, and how many more requests are `waiting`; or null |
+| `elsewhere` | Whether it's busy with something that didn't come through here, if llama-server serves `/slots` |
+| `last` | The last job: how long `ago` it started, how many `seconds` it took, and its `outcome` (`answered`, `failed`, or `gone` if Home Assistant hung up) |
+| `speed` | The last reply's `tokens_per_second`, and `reading_seconds` before it |
+| `failure` | How long `ago` a job last failed, and `why` |
+| `say` | A sentence for each of `reachable`, `doing`, `last`, `running`, `speed`, `model` and `failure` |
+
+A job is a whole answer, with the tools it calls on the way. It's all kept in memory, so it starts again when
+the primer does, and what was asked or answered isn't in it. The dispatcher's routing check counts as busy,
+but not as the last job.
+
 ## Run
 
 ```sh
